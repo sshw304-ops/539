@@ -13,34 +13,66 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - run: pip install taiwanlottery
+      - run: pip install taiwanlottery beautifulsoup4 requests
       - run: |
           python - << 'EOF'
-          import json
+          import json, os, re, sys
           from datetime import date
+          import requests
+          from bs4 import BeautifulSoup
           from TaiwanLottery import TaiwanLotteryCrawler
+
+          seen = {}
+          if os.path.exists("latest.json"):
+              try:
+                  old = json.load(open("latest.json", encoding="utf-8")).get("draws", [])
+                  for r in old:
+                      if r.get("date") and len(r.get("nums", [])) == 5:
+                          seen[r["date"]] = r
+              except Exception:
+                  pass
 
           crawler = TaiwanLotteryCrawler()
           today = date.today()
-          raw = []
           for i in range(4):
               y = today.year if today.month - i > 0 else today.year - 1
               m = (today.month - i - 1) % 12 + 1
               try:
-                  raw.extend(crawler.daily_cash([str(y), f"{m:02d}"]) or [])
-              except Exception:
-                  pass
+                  res = crawler.daily_cash([str(y), f"{m:02d}"]) or []
+                  print(f"{y}-{m:02d} count:", len(res), "sample:", res[0] if res else None)
+                  for r in res:
+                      d = str(r.get("開獎日期", ""))[:10].replace("-", "/")
+                      nums = r.get("獎號", [])
+                      if d and len(nums) == 5:
+                          seen[d] = {"date": d, "period": str(r.get("期別", "")), "nums": [int(x) for x in nums]}
+              except Exception as e:
+                  print(f"Crawler error {y}-{m:02d}:", repr(e))
 
-          seen = {}
-          for r in raw:
-              d = str(r.get("開獎日期", ""))[:10].replace("-", "/")
-              nums = r.get("獎號", [])
-              if d and len(nums) == 5:
-                  seen[d] = {"date": d, "period": str(r.get("期別", "")), "nums": [int(x) for x in nums]}
+          # 備援：若主來源無資料，改抓中國信託官方開獎頁最新一期
+          if not seen:
+              try:
+                  resp = requests.get("https://lotto.ctbcbank.com/result_all.htm", timeout=15)
+                  resp.encoding = resp.apparent_encoding or "utf-8"
+                  txt = BeautifulSoup(resp.text, "html.parser").get_text(" ", strip=True)
+                  m = re.search(r"今彩539.*?第(\d+)\s*期.*?民國\s*(\d+)\s*年\s*(\d+)\s*月\s*(\d+)\s*日.*?依開出順序排列：\s*([\d\s]+)", txt)
+                  if m:
+                      period, roc_y, mon, day, nums_str = m.groups()
+                      d = f"{int(roc_y)+1911}/{int(mon):02d}/{int(day):02d}"
+                      nums = [int(x) for x in nums_str.split()[:5]]
+                      if len(nums) == 5:
+                          seen[d] = {"date": d, "period": period, "nums": nums}
+                          print("Fallback CTBC OK:", seen[d])
+              except Exception as e:
+                  print("Fallback error:", repr(e))
+
+          if not seen:
+              print("No draws fetched from any source!")
+              sys.exit(1)
 
           draws = [seen[k] for k in sorted(seen.keys())][-80:]
           with open("latest.json", "w", encoding="utf-8") as f:
               json.dump({"draws": draws}, f, ensure_ascii=False, indent=2)
+          print("Saved draws:", len(draws), "latest:", draws[-1])
           EOF
       - run: |
           git config user.name "github-actions[bot]"
